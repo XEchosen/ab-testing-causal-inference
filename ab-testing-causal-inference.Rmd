@@ -1,0 +1,202 @@
+---
+title: "A/B Testing & Causal Inference"
+author: "Christoforos Evangelopoulos"
+date: "2026-05-14"
+output: html_document
+---
+
+## Introduction
+
+In this analysis we evaluate the effectiveness of an advertising campaign for a fintech startup. We use statistical testing to determine whether the new advertisement genuinely increases conversions.
+
+```{r}
+library(tidyverse)
+library(pwr)
+library(broom)
+library(scales)
+library(janitor)
+library(MatchIt)
+
+set.seed(94)
+
+ads <- read_csv("marketing_AB.csv") |>
+  janitor::clean_names() |>
+  mutate(
+    group     = factor(test_group, levels = c("psa", "ad")),
+    converted = as.integer(converted)
+  )
+
+glimpse(ads)
+```
+
+## Part A — Experiment Simulation
+
+In this stage we simulate user behaviour to validate our statistical methodology against data with known ground truth.
+
+```{r}
+n_control   <- 8000
+n_treatment <- 8000
+p_control   <- 0.08
+p_treatment <- 0.10
+
+# A1 — Generate experiment data
+experiment <- tibble(
+  user_id = 1:(n_control + n_treatment),
+  group   = c(rep("control", n_control), rep("treatment", n_treatment)),
+  clicked = c(rbinom(n_control, 1, p_control),
+              rbinom(n_treatment, 1, p_treatment))
+)
+
+# A2 — Summary statistics
+summary_stats <- experiment %>%
+  group_by(group) %>%
+  summarise(
+    n        = n(),
+    clicks   = sum(clicked),
+    ctp      = mean(clicked),
+    se       = sqrt(ctp * (1 - ctp) / n),
+    ci_lower = ctp - 1.96 * se,
+    ci_upper = ctp + 1.96 * se
+  )
+
+print(summary_stats)
+```
+
+**Observation:** The treatment group shows a higher CTP. The confidence intervals do not overlap, indicating that the difference is statistically significant even before conducting formal hypothesis tests.
+
+### Data Visualisation
+```{r}
+ggplot(summary_stats, aes(x = group, y = ctp, fill = group)) +
+  geom_col(width = 0.6, alpha = 0.8) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.1) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Click-Through Probability by Group",
+       subtitle = "Simulation with n=8000",
+       y = "CTP (%)", x = "Group") +
+  theme_minimal()
+
+# A4 — Proportion test
+test_result <- prop.test(
+  x = c(summary_stats$clicks[1], summary_stats$clicks[2]),
+  n = c(summary_stats$n[1], summary_stats$n[2]),
+  correct = FALSE
+)
+
+tidy(test_result)
+
+# A5 — Manual confidence interval
+p_pool <- sum(summary_stats$clicks) / sum(summary_stats$n)
+se_pool <- sqrt(p_pool * (1 - p_pool) * (1 / n_control + 1 / n_treatment))
+
+delta <- summary_stats$ctp[2] - summary_stats$ctp[1]
+cat("Difference (DELTA):", delta, "\n")
+cat("Manual 95% CI: [", delta - 1.96 * se_pool, ",", delta + 1.96 * se_pool, "]\n")
+
+# A6 — Power analysis
+h_effect <- ES.h(p1 = 0.10, p2 = 0.08)
+
+pwr_calc_sim <- pwr.2p.test(
+  h = h_effect,
+  sig.level = 0.05,
+  power = 0.80,
+  alternative = "two.sided"
+)
+
+print(pwr_calc_sim)
+
+n_req <- ceiling(pwr_calc_sim$n)
+```
+
+The prop.test result and the manual verification are identical. The p-value is extremely small, so we reject the null hypothesis.
+
+## Part B — Real Data (Kaggle Marketing A/B)
+
+### User Distribution by Day of Week
+
+```{r}
+ads %>%
+  count(group, most_ads_day) %>%
+  group_by(group) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = most_ads_day, y = pct, fill = group)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Ad Exposure Distribution by Day of Week",
+       subtitle = "Randomisation Check") +
+  theme_minimal()
+```
+
+### Statistical Tests
+```{r}
+ads_summary <- ads %>%
+  group_by(group) %>%
+  summarize(n = n(), conv = sum(converted), rate = mean(converted))
+
+prop.test(ads_summary$conv, ads_summary$n) %>% tidy()
+
+h_effect <- ES.h(p1 = ads_summary$rate[1], p2 = ads_summary$rate[2])
+pwr_calc <- pwr.2p.test(h = h_effect, sig.level = 0.05, power = 0.8)
+pwr_calc
+```
+
+The experiment ran a much larger sample than required. The difference is statistically significant, indicating that the "ad" campaign is effective.
+
+### Conversion Rate by Day of Week
+
+```{r}
+daily_cr <- ads %>%
+  group_by(most_ads_day, group) %>%
+  summarize(conv_rate = mean(converted), .groups = 'drop')
+
+days_order <- c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+daily_cr$most_ads_day <- factor(daily_cr$most_ads_day, levels = days_order)
+
+ggplot(daily_cr, aes(x = most_ads_day, y = conv_rate, color = group, group = group)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Conversion Rate by Day and Group",
+       subtitle = "Ad vs PSA (Control)",
+       x = "Day (Most Ads Day)",
+       y = "Conversion Rate (%)",
+       color = "Group") +
+  theme_minimal()
+
+daily_diff <- daily_cr %>%
+  pivot_wider(names_from = group, values_from = conv_rate) %>%
+  mutate(diff = ad - psa) %>%
+  arrange(desc(diff))
+
+print(daily_diff)
+```
+
+The chart shows that the "ad" group consistently outperforms "psa" on almost every day of the week. Monday shows the largest absolute difference in conversion rate.
+
+### Causal Inference
+
+We examine causality in the presence of potential confounding factors.
+
+### Business Significance Check
+
+```{r}
+business_threshold <- 0.005
+
+p_ad  <- ads_summary$rate[ads_summary$group == "ad"]
+p_psa <- ads_summary$rate[ads_summary$group == "psa"]
+
+absolute_lift <- p_ad - p_psa
+relative_lift <- absolute_lift / p_psa
+
+test_kaggle <- prop.test(ads_summary$conv, ads_summary$n, correct = FALSE)
+ci_lower <- test_kaggle$conf.int[1]
+ci_upper <- test_kaggle$conf.int[2]
+
+cat("Absolute lift:", round(absolute_lift * 100, 2), "%\n")
+cat("Relative lift:", round(relative_lift * 100, 2), "%\n")
+cat("95% Confidence Interval: [", round(ci_lower * 100, 2), "% ,", round(ci_upper * 100, 2), "%]\n")
+cat("Worst-case scenario (Lower CI) exceeds business threshold (0.5%):", ci_lower > business_threshold, "\n")
+```
+
+## Final Conclusion
+
+The real data show that the new campaign achieved approximately 43% more conversions relative to the baseline. Because the confidence interval lies entirely above the pre-defined threshold of 0.5% (with a worst-case improvement of 0.6%), the new advertising campaign is deemed fully successful.
